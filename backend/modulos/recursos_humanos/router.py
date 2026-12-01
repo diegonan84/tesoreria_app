@@ -4,6 +4,7 @@ Recursos Humanos - Control de Fichadas
 Acceso por página, con los mismos códigos que CATALOGO_PERMISOS en frontend/js/app.js:
   - RRHH_Fichadas   → Control de Fichadas
   - RRHH_HomeOffice → Tablero de Home Office
+  - RRHH_Historial  → Historial de fichadas
 Igual que en el frontend: el código de módulo "RRHH" sin ninguna página tildada da acceso a todas,
 y Administrador entra a todo.
 """
@@ -29,7 +30,7 @@ from .models import (Marcacion, HomeOfficeDia, PeriodoSinControl, PersonalHorari
                      FichadaArchivo, FichadaDiaria, BancoHorasMovimiento,
                      DIAS_SEMANA, TIPOS_DIA, TIPO_POR_DEFECTO)
 
-PAGINAS_RRHH = ("RRHH_Fichadas", "RRHH_HomeOffice")
+PAGINAS_RRHH = ("RRHH_Fichadas", "RRHH_HomeOffice", "RRHH_Historial")
 
 
 def _tiene_pagina(roles, pagina: str) -> bool:
@@ -48,6 +49,7 @@ def _requiere_pagina(pagina: str, nombre: str):
 
 _fichadas = _requiere_pagina("RRHH_Fichadas", "Control de Fichadas")
 _home_office = _requiere_pagina("RRHH_HomeOffice", "el Tablero de Home Office")
+_historial = _requiere_pagina("RRHH_Historial", "el Historial de fichadas")
 
 router = APIRouter(prefix="/api/rrhh", tags=["Recursos Humanos"])
 
@@ -664,9 +666,9 @@ def _fecha_hora_local(dt: Optional[datetime]) -> Optional[str]:
 @router.post("/fichadas/analizar")
 async def analizar_fichadas(request: Request, archivo: UploadFile = File(...),
                             db: Session = Depends(get_db), actual=Depends(_fichadas)):
-    """Lee el Excel de asistencia y devuelve las alertas (las fichadas no se guardan, así que el mismo
-    archivo se puede analizar las veces que haga falta). Lo único que se guarda es lo que debe cada
-    persona en el banco de horas, una sola vez por persona y fecha: re-analizar no duplica."""
+    """Lee el Excel de asistencia y devuelve las alertas. Se puede analizar el mismo archivo las veces que haga
+    falta: la primera vez que se carga un día se guardan sus fichadas en el historial y lo que debe cada persona
+    en el banco de horas (una sola vez por persona y fecha). Días anteriores al último cargado: solo consulta."""
     contenido = await archivo.read()
     if len(contenido) > MAX_EXCEL_BYTES:
         raise HTTPException(status_code=400, detail="El archivo supera los 5 MB.")
@@ -704,7 +706,11 @@ async def analizar_fichadas(request: Request, archivo: UploadFile = File(...),
             "alertas": alertas,
         })
     filas.sort(key=lambda x: x["nombre"].upper())
-    banco = sumar_deudas_al_banco(db, datos, archivo.filename, actual, simular=False)
+    ultima = ultimo_dia_cargado(db)
+    finales = {(excel_home_office.solo_digitos(x["cuil"]), x["fecha"]): [{"codigo": a["codigo"], "texto": a["texto"]}
+                                                                        for a in x["alertas"]] for x in filas}
+    banco = sumar_deudas_al_banco(db, datos, archivo.filename, actual, simular=False, ultima=ultima)
+    historial = guardar_historial(db, datos, finales, contenido, archivo.filename, actual, ultima)
     if banco["sumados"] or banco["compensados"]:
         rango = _fecha_corta(datos["desde"]) + ("" if datos["desde"] == datos["hasta"] else f" al {_fecha_corta(datos['hasta'])}")
         _auditar(db, actual, request, f"Banco de horas: {banco['sumados']} deudas sumadas y {banco['compensados']} compensadas "
@@ -712,7 +718,7 @@ async def analizar_fichadas(request: Request, archivo: UploadFile = File(...),
     return {
         "archivo": archivo.filename, "hoja": datos["hoja"], "desde": datos["desde"], "hasta": datos["hasta"],
         "filas": filas, "avisos": datos["avisos"], "sin_control": sin_control,
-        "banco": banco,
+        "banco": banco, "historial": historial,
         "resumen": [{"codigo": k, "nombre": n, "cantidad": resumen.get(k, 0)} for k, n in excel_fichadas.NOMBRES_ALERTA.items()],
     }
 
@@ -1104,7 +1110,46 @@ async def sumar_fichadas_al_banco(
     return resultado
 
 
-def sumar_deudas_al_banco(db: Session, datos: dict, archivo_nombre: Optional[str], actual: dict, simular: bool) -> dict:
+def ultimo_dia_cargado(db: Session) -> Optional[date]:
+    """Último día de fichadas ya cargado (en el historial o en el banco de horas)."""
+    fechas = [db.query(func.max(FichadaDiaria.fecha)).scalar(),
+              db.query(func.max(BancoHorasMovimiento.fecha)).filter(BancoHorasMovimiento.tipo == "FICHADA").scalar()]
+    fechas = [f for f in fechas if f]
+    return max(fechas) if fechas else None
+
+
+def guardar_historial(db: Session, datos: dict, finales: dict, contenido: bytes, archivo_nombre: Optional[str],
+                      actual: dict, ultima: Optional[date]) -> dict:
+    """Guarda en el historial las fichadas de cada persona y día la PRIMERA vez que se carga ese día.
+    Los días anteriores al último ya cargado no se guardan (solo consulta), igual que en el banco.
+    finales: {(cuil, fecha): alertas ya filtradas (sin control, etc.)}."""
+    existentes = {(c, f) for c, f in db.query(FichadaDiaria.cuil, FichadaDiaria.fecha).filter(
+        FichadaDiaria.fecha >= datos["desde"], FichadaDiaria.fecha <= datos["hasta"])}
+    nuevas = [f for f in datos["filas"]
+              if not (ultima and f["fecha"] < ultima)
+              and (excel_home_office.solo_digitos(f["cuil"]), f["fecha"]) not in existentes]
+    if not nuevas:
+        return {"guardadas": 0, "ya_guardadas": len(datos["filas"]) - len(nuevas)}
+    huella = hashlib.sha256(contenido).hexdigest()
+    arch = db.query(FichadaArchivo).filter(FichadaArchivo.hash_sha256 == huella).first()
+    if arch is None:
+        arch = FichadaArchivo(nombre=(archivo_nombre or "sin nombre")[:200], hash_sha256=huella,
+                              desde=datos["desde"], hasta=datos["hasta"], filas=len(datos["filas"]),
+                              subido_por_id=actual.get("id"))
+        db.add(arch)
+        db.flush()
+    usuarios = {excel_home_office.solo_digitos(u.cuil): u.id for u in db.query(User.id, User.cuil)}
+    for f in nuevas:
+        cuil = excel_home_office.solo_digitos(f["cuil"])
+        valores = _valores_fichada({**f, "alertas": finales.get((cuil, f["fecha"]), [])})
+        db.add(FichadaDiaria(archivo_id=arch.id, usuario_id=usuarios.get(cuil), cuil=cuil, fecha=f["fecha"], **valores))
+        existentes.add((cuil, f["fecha"]))
+    db.commit()
+    return {"guardadas": len(nuevas), "ya_guardadas": len(datos["filas"]) - len(nuevas)}
+
+
+def sumar_deudas_al_banco(db: Session, datos: dict, archivo_nombre: Optional[str], actual: dict, simular: bool,
+                          ultima: Optional[date] = None) -> dict:
     """Actualiza el banco con el Excel de asistencia (una sola vez por persona y fecha, y en orden:
     los días anteriores al último ya cargado en el banco no se tocan, quedan solo para consulta):
       - convocados con menos de 7 h → suma lo que deben;
@@ -1116,7 +1161,8 @@ def sumar_deudas_al_banco(db: Session, datos: dict, archivo_nombre: Optional[str
     sumados, repetidos, detalle, total = 0, 0, [], 0
     compensados, total_compensado = 0, 0
     # El banco avanza en orden: un Excel con fecha anterior al último día cargado es solo consulta
-    ultima = db.query(func.max(BancoHorasMovimiento.fecha)).filter(BancoHorasMovimiento.tipo == "FICHADA").scalar()
+    if ultima is None:
+        ultima = ultimo_dia_cargado(db)
     anteriores = 0
     saldos = {c: int(m or 0) for c, m in db.query(BancoHorasMovimiento.cuil, func.sum(BancoHorasMovimiento.minutos))
               .group_by(BancoHorasMovimiento.cuil)}
@@ -1229,3 +1275,61 @@ def ajuste_banco_horas(datos: AjusteBancoIn, request: Request, db: Session = Dep
     _auditar(db, actual, request, f"Banco de horas: ajuste de {_hhmm_signo(datos.minutos)} h a {nombre or cuil}"
                                   + (f" ({datos.detalle})" if datos.detalle else ""))
     return detalle_banco_horas(cuil, db)
+
+
+
+# ---------------------------------------------------------------------------
+# Historial de fichadas (lo guardado la primera vez que se cargó cada día)
+# ---------------------------------------------------------------------------
+@router.get("/historial/dias", dependencies=[Depends(_historial)])
+def historial_dias(anio: int, mes: int, db: Session = Depends(get_db)):
+    """Días del mes que tienen fichadas guardadas, con cuántas personas y alertas."""
+    if not 1 <= mes <= 12:
+        raise HTTPException(status_code=400, detail="Mes inválido.")
+    desde = date(anio, mes, 1)
+    hasta = date(anio + (mes == 12), 1 if mes == 12 else mes + 1, 1)
+    filas = (db.query(FichadaDiaria.fecha, func.count(FichadaDiaria.id),
+                      func.count(FichadaDiaria.alertas))
+             .filter(FichadaDiaria.fecha >= desde, FichadaDiaria.fecha < hasta)
+             .group_by(FichadaDiaria.fecha).all())
+    return [{"fecha": f, "personas": n, "con_alertas": a} for f, n, a in sorted(filas)]
+
+
+@router.get("/historial/dia/{fecha}", dependencies=[Depends(_historial)])
+def historial_dia(fecha: date, db: Session = Depends(get_db)):
+    """Fichadas guardadas de un día, con el archivo del que salieron."""
+    filas = (db.query(FichadaDiaria, User).outerjoin(User, FichadaDiaria.usuario_id == User.id)
+             .options(joinedload(User.sector)).filter(FichadaDiaria.fecha == fecha)
+             .order_by(FichadaDiaria.nombre).all())
+    archivos = {a.id: a for a in db.query(FichadaArchivo).filter(
+        FichadaArchivo.id.in_({x.archivo_id for x, _ in filas}))}
+    autores = {u.id: f"{u.apellido}, {u.nombre}" for u in db.query(User).filter(
+        User.id.in_({a.subido_por_id for a in archivos.values() if a.subido_por_id}))}
+    return {
+        "fecha": fecha,
+        "archivos": [{"nombre": a.nombre, "subido_por": autores.get(a.subido_por_id), "fecha_subida": a.fecha_subida}
+                     for a in archivos.values()],
+        "filas": [_fichada_out(x, u.sector.nombre if u and u.sector else None) for x, u in filas],
+    }
+
+
+@router.get("/historial/buscar", dependencies=[Depends(_historial)])
+def historial_buscar(q: str, desde: Optional[date] = None, hasta: Optional[date] = None, db: Session = Depends(get_db)):
+    """Fichadas guardadas de una persona (nombre, apellido o CUIL) entre dos fechas."""
+    q = (q or "").strip()
+    if len(q) < 2:
+        raise HTTPException(status_code=400, detail="Escribí al menos 2 letras del nombre o el CUIL.")
+    consulta = (db.query(FichadaDiaria, User).outerjoin(User, FichadaDiaria.usuario_id == User.id)
+                .options(joinedload(User.sector)))
+    digitos = excel_home_office.solo_digitos(q)
+    if len(digitos) >= 6:
+        consulta = consulta.filter(FichadaDiaria.cuil.like(f"%{digitos}%"))
+    else:
+        for palabra in q.split():
+            consulta = consulta.filter(FichadaDiaria.nombre.ilike(f"%{palabra}%"))
+    if desde:
+        consulta = consulta.filter(FichadaDiaria.fecha >= desde)
+    if hasta:
+        consulta = consulta.filter(FichadaDiaria.fecha <= hasta)
+    filas = consulta.order_by(FichadaDiaria.fecha.desc(), FichadaDiaria.nombre).limit(500).all()
+    return [_fichada_out(x, u.sector.nombre if u and u.sector else None) for x, u in filas]

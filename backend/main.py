@@ -116,6 +116,9 @@ def serve_control_fichadas(): return FileResponse("frontend/vistas/control_ficha
 @app.get("/home-office")
 def serve_home_office(): return FileResponse("frontend/vistas/home_office.html")
 
+@app.get("/historial-fichadas")
+def serve_historial_fichadas(): return FileResponse("frontend/vistas/historial_fichadas.html")
+
 # --------------------------------------------------
 # RUTAS DEL FRONTEND - MÓDULO PATRIMONIO
 # --------------------------------------------------

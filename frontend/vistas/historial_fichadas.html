@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Historial de Fichadas</title>
+    <link rel="stylesheet" href="/archivos/css/styles.css">
+    <style>
+        .hi-grid { display: grid; grid-template-columns: 300px 1fr 280px; gap: 16px; align-items: start; margin-top: 16px; }
+        @media (max-width: 1200px) { .hi-grid { grid-template-columns: 1fr; } }
+        .hi-card { padding: 16px; }
+        .hi-cal-cab { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+        .hi-cal-cab b { color: #1a3644; }
+        .hi-cal-cab button { border: none; background: none; font-size: 1.2em; cursor: pointer; color: #1a3644; padding: 2px 8px; }
+        .hi-cal { width: 100%; border-collapse: collapse; text-align: center; font-size: 0.9em; }
+        .hi-cal th { color: #6b7c85; font-weight: 600; font-size: 0.8em; padding: 4px 0; }
+        .hi-cal td { padding: 2px; }
+        .hi-dia { width: 34px; height: 34px; border-radius: 8px; border: 1px solid transparent; background: none; cursor: default;
+                  color: #9aa8ae; position: relative; }
+        .hi-dia.con-datos { color: #1a3644; font-weight: 600; cursor: pointer; border-color: #cfe5e1; background: #eef7f5; }
+        .hi-dia.con-datos::after { content: ""; position: absolute; bottom: 4px; left: 50%; width: 5px; height: 5px; margin-left: -2px;
+                                   border-radius: 50%; background: #58a598; }
+        .hi-dia.con-alertas::after { background: #d9822b; }
+        .hi-dia.seleccionado { background: #1a3644; color: #fff; border-color: #1a3644; }
+        .hi-dia.hoy { outline: 2px solid #58a598; }
+        .hi-leyenda { font-size: 0.8em; color: #6b7c85; margin-top: 8px; display: flex; gap: 12px; flex-wrap: wrap; }
+        .hi-punto { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+        .hi-etiqueta { font-size: 0.75em; color: #6b7c85; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; margin-top: 10px; }
+        .hi-valor { color: #1a3644; }
+        .hi-titulo { font-size: 1.1em; color: #1a3644; margin: 2px 0 6px; }
+        .hi-filtros { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 10px; }
+        .hi-buscar label { display: block; font-size: 0.85em; color: #6b7c85; margin-top: 10px; }
+        .hi-buscar input { width: 100%; box-sizing: border-box; padding: 7px 8px; border: 1px solid #cfd8dc; border-radius: 6px; font: inherit; }
+        .hi-buscar .acciones { display: flex; gap: 10px; align-items: center; margin-top: 14px; }
+        .hi-btn { border: none; border-radius: 8px; padding: 9px 18px; font-weight: 600; cursor: pointer; color: #fff; background: #58a598; }
+        .hi-btn:hover { background: #4a9387; }
+        .hi-link { border: none; background: none; color: #2c6d62; font-weight: 600; cursor: pointer; text-decoration: underline; }
+        .fi-tabla { width: 100%; border-collapse: collapse; font-size: 0.9em; }
+        .fi-tabla th, .fi-tabla td { padding: 6px 8px; border-bottom: 1px solid #e6eaec; text-align: left; vertical-align: top; }
+        .fi-tabla thead th { background: #f3f6f7; position: sticky; top: 0; }
+        .fi-tabla td.c { text-align: center; white-space: nowrap; }
+        .fi-sub { color: #6b7c85; font-size: 0.85em; }
+        .fi-alerta { display: inline-block; margin: 0 4px 3px 0; padding: 2px 8px; border-radius: 10px; font-size: 0.85em; font-weight: 600; }
+        .fi-alerta.FALTA_COMPENSAR { background: #fdeee0; color: #8a4a0f; border: 1px solid #f0b37e; }
+        .fi-alerta.CAMBIO_HORARIO { background: #e8eaf6; color: #283593; border: 1px solid #9fa8da; }
+        .fi-alerta.ERROR_FICHAR { background: #fdecea; color: #b3261e; border: 1px solid #f1a9a3; }
+        .fi-alerta.FALTA_REGISTRO { background: #fff8e1; color: #6d5600; border: 1px solid #e6cf7a; }
+        .fi-alerta.HORAS_DE_MAS { background: #e8f5e9; color: #2e7d32; border: 1px solid #a5d6a7; }
+        .fi-ok { color: #2e7d32; font-size: 0.85em; }
+        .fi-dif { color: #b3261e; font-weight: 600; }
+        .hi-vacio { text-align: center; color: #6b7c85; padding: 40px 10px; }
+        .hi-vacio svg { display: block; margin: 0 auto 10px; color: #b0bec5; }
+    </style>
+</head>
+<body>
+
+    <nav class="navbar-ba" id="global-navbar"></nav>
+    <aside class="sidebar-ba" id="global-sidebar"></aside>
+    <div id="global-chat" class="chat-widget"></div>
+
+    <main class="dashboard-body">
+        <h2 style="margin-top: 50px; color: #1a3644;">Historial de Fichadas</h2>
+        <p>Registro de lo que se cargó cada día desde el Excel de fichadas (se guarda la primera vez que se analiza ese día en
+           <b>Control de Fichadas</b>). Elegí un día del calendario o buscá a una persona entre dos fechas.</p>
+
+        <div class="hi-grid">
+            <!-- Calendario y resumen del día -->
+            <div>
+                <div class="card hi-card">
+                    <div class="hi-cal-cab">
+                        <button type="button" id="hi-mes-ant" title="Mes anterior">‹</button>
+                        <b id="hi-mes-titulo"></b>
+                        <button type="button" id="hi-mes-sig" title="Mes siguiente">›</button>
+                    </div>
+                    <table class="hi-cal">
+                        <thead><tr><th>LUN</th><th>MAR</th><th>MIÉ</th><th>JUE</th><th>VIE</th><th>SÁB</th><th>DOM</th></tr></thead>
+                        <tbody id="hi-cal-cuerpo"></tbody>
+                    </table>
+                    <div class="hi-leyenda">
+                        <span><span class="hi-punto" style="background:#58a598"></span>Día cargado</span>
+                        <span><span class="hi-punto" style="background:#d9822b"></span>Con alertas</span>
+                    </div>
+                </div>
+                <div class="card hi-card" style="margin-top:16px; border-left:4px solid #58a598;">
+                    <div class="fi-sub">Día seleccionado</div>
+                    <div class="hi-titulo" id="hi-dia-titulo">—</div>
+                    <div class="hi-etiqueta">Personas</div><div class="hi-valor" id="hi-dia-personas">Sin datos</div>
+                    <div class="hi-etiqueta">Con alertas</div><div class="hi-valor" id="hi-dia-alertas">Sin datos</div>
+                    <div class="hi-etiqueta">Cargado desde</div><div class="hi-valor" id="hi-dia-archivo">Sin datos</div>
+                </div>
+            </div>
+
+            <!-- Resultados -->
+            <div class="card hi-card" style="overflow-x:auto;">
+                <div class="hi-filtros">
+                    <div style="flex:1;">
+                        <div class="hi-titulo" id="hi-res-titulo">Fichadas</div>
+                        <div class="fi-sub" id="hi-res-sub"></div>
+                    </div>
+                    <label>Filtrar<br><input type="search" id="hi-filtro" placeholder="Nombre o CUIL…"></label>
+                    <label><input type="checkbox" id="hi-solo-alertas"> Solo con alertas</label>
+                </div>
+                <table class="fi-tabla">
+                    <thead><tr><th>Persona</th><th>Fecha</th><th class="c">Convocado</th><th class="c">Teórico</th>
+                        <th class="c">Real</th><th class="c">Horas</th><th>Incidencia / estado</th><th>Alertas</th></tr></thead>
+                    <tbody id="hi-cuerpo"></tbody>
+                </table>
+            </div>
+
+            <!-- Buscar fichadas -->
+            <div class="card hi-card hi-buscar" style="background:#f6f9fa;">
+                <div class="hi-titulo">Buscar fichadas</div>
+                <label>Persona (nombre, apellido o CUIL)<input type="search" id="hi-q" placeholder="Ej: Barbuto"></label>
+                <label>Desde<input type="date" id="hi-desde"></label>
+                <label>Hasta<input type="date" id="hi-hasta"></label>
+                <div class="acciones">
+                    <button type="button" class="hi-btn" id="hi-buscar">Buscar</button>
+                    <button type="button" class="hi-link" id="hi-resetear">Resetear búsqueda</button>
+                </div>
+            </div>
+        </div>
+    </main>
+    <script src="/archivos/js/app.js"></script>
+    <script src="/archivos/js/notificaciones.js"></script>
+    <script src="/archivos/js/chat.js"></script>
+    <script src="/archivos/js/historial_fichadas.js"></script>
+</body>
+</html>
