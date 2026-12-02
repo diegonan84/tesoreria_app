@@ -50,6 +50,7 @@
         #fi-resultado ul { margin: 6px 0 0 18px; max-height: 160px; overflow-y: auto; }
         .fi-botones { margin-top: 10px; display: flex; gap: 8px; }
         .fi-error { color: #b3261e; }
+        .fi-pregunta { background: #eef7f5; border: 1px solid #a8d5cc; color: #1a3644; border-radius: 6px; padding: 10px 14px; margin-bottom: 6px; }
         .fi-aviso-banco { background: #fff8e1; border: 1px solid #e6cf7a; color: #6d5600; border-radius: 6px; padding: 8px 12px; margin-bottom: 6px; }
         .bh-debe { color: #b3261e; font-weight: 600; }
         .bh-favor { color: #2e7d32; font-weight: 600; }
@@ -68,10 +69,9 @@
     <main class="dashboard-body">
         <h2 style="margin-top: 50px; color: #1a3644;">Control de Fichadas</h2>
         <p>Elegí el Excel de <b>Asistencia biométrico</b> con <b>Importar Excel de fichadas</b> y revisá las alertas de cada persona.
-           Podés analizar el mismo archivo todas las veces que quieras: la primera vez que se carga un día se guardan sus fichadas
-           en <b>RRHH &gt; Historial</b>.
-           Al analizar, lo que debe cada persona se suma solo al <b>banco de horas</b>; cada persona y día se suma una sola vez,
-           así que volver a analizar el mismo archivo no duplica. Los días se cargan en orden: un Excel con fecha anterior
+           Analizar es <b>solo consulta</b>: podés analizar el mismo archivo todas las veces que quieras. Al terminar te pregunta
+           <b>¿Desea cargar al banco de horas?</b>; si aceptás, se cargan el banco y el <b>Historial</b> (cada día una sola vez).
+           Lo que debe cada persona se suma al <b>banco de horas</b> solo si confirmás la carga. Los días se cargan en orden: un Excel con fecha anterior
            al último día cargado en el banco se puede consultar, pero no modifica el banco de horas.
            Si el día tiene una incidencia cargada (licencia, etc.), no se marca alerta. Los Cód Reg <b>Autoridades Superiores</b> y <b>Externo</b> no se controlan.</p>
 

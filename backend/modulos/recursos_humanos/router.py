@@ -663,22 +663,20 @@ def _fecha_hora_local(dt: Optional[datetime]) -> Optional[str]:
     return (dt - timedelta(hours=3)).strftime("%d/%m/%Y %H:%M") if dt else None
 
 
-@router.post("/fichadas/analizar")
-async def analizar_fichadas(request: Request, archivo: UploadFile = File(...),
-                            db: Session = Depends(get_db), actual=Depends(_fichadas)):
-    """Lee el Excel de asistencia y devuelve las alertas. Se puede analizar el mismo archivo las veces que haga
-    falta: la primera vez que se carga un día se guardan sus fichadas en el historial y lo que debe cada persona
-    en el banco de horas (una sola vez por persona y fecha). Días anteriores al último cargado: solo consulta."""
+async def _leer_excel_fichadas(archivo: UploadFile):
     contenido = await archivo.read()
     if len(contenido) > MAX_EXCEL_BYTES:
         raise HTTPException(status_code=400, detail="El archivo supera los 5 MB.")
     try:
-        datos = excel_fichadas.leer(contenido)
+        return contenido, excel_fichadas.leer(contenido)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:
         raise HTTPException(status_code=400, detail="No se pudo leer el archivo. Tiene que ser un Excel .xlsx.")
 
+
+def _procesar_fichadas(db: Session, datos: dict):
+    """Arma las filas para mostrar (con alertas finales: sin control por Cód Reg, etc.)."""
     usuarios = {excel_home_office.solo_digitos(u.cuil): u for u in db.query(User).options(joinedload(User.sector))}
     sectores = {c: (u.sector.nombre if u.sector else None) for c, u in usuarios.items()}
     h = lambda t: t.strftime("%H:%M") if t else None
@@ -706,21 +704,73 @@ async def analizar_fichadas(request: Request, archivo: UploadFile = File(...),
             "alertas": alertas,
         })
     filas.sort(key=lambda x: x["nombre"].upper())
-    ultima = ultimo_dia_cargado(db)
     finales = {(excel_home_office.solo_digitos(x["cuil"]), x["fecha"]): [{"codigo": a["codigo"], "texto": a["texto"]}
                                                                         for a in x["alertas"]] for x in filas}
-    banco = sumar_deudas_al_banco(db, datos, archivo.filename, actual, simular=False, ultima=ultima)
-    historial = guardar_historial(db, datos, finales, contenido, archivo.filename, actual, ultima)
-    if banco["sumados"] or banco["compensados"]:
-        rango = _fecha_corta(datos["desde"]) + ("" if datos["desde"] == datos["hasta"] else f" al {_fecha_corta(datos['hasta'])}")
-        _auditar(db, actual, request, f"Banco de horas: {banco['sumados']} deudas sumadas y {banco['compensados']} compensadas "
-                                      f"con horas de más, fichadas del {rango} ({archivo.filename})")
+    return filas, finales, resumen, sin_control
+
+
+def _estado_carga(db: Session, datos: dict, ultima: Optional[date]) -> dict:
+    """¿Ya se cargó este día (o días) en el banco/historial? Con quién y cuándo, para avisarlo."""
+    fechas = sorted({f["fecha"] for f in datos["filas"]})
+    cargadas = sorted({f for (f,) in db.query(FichadaDiaria.fecha).filter(FichadaDiaria.fecha.in_(fechas)).distinct()}
+                      | {f for (f,) in db.query(BancoHorasMovimiento.fecha).filter(
+                          BancoHorasMovimiento.tipo == "FICHADA", BancoHorasMovimiento.fecha.in_(fechas)).distinct()})
+    detalle = []
+    for f in cargadas:
+        x = db.query(FichadaDiaria).filter(FichadaDiaria.fecha == f).first()
+        a = db.get(FichadaArchivo, x.archivo_id) if x else None
+        u = db.get(User, a.subido_por_id) if a and a.subido_por_id else None
+        detalle.append(f"{_fecha_corta(f)}" + (f" (cargado el {_fecha_hora_local(a.fecha_subida)}" +
+                                               (f" por {u.apellido}, {u.nombre}" if u else "") + ")" if a else ""))
+    anteriores = [f for f in fechas if ultima and f < ultima and f not in cargadas]
+    return {
+        "fechas": fechas, "ya_cargadas": cargadas, "detalle": detalle,
+        "anteriores": anteriores, "ultima_fecha_banco": ultima,
+        "todo_cargado": bool(fechas) and all(f in cargadas for f in fechas),
+        "solo_consulta": bool(fechas) and all((f in cargadas) or (ultima and f < ultima) for f in fechas),
+    }
+
+
+@router.post("/fichadas/analizar")
+async def analizar_fichadas(archivo: UploadFile = File(...), db: Session = Depends(get_db), actual=Depends(_fichadas)):
+    """Solo consulta: lee el Excel de asistencia y devuelve las alertas, sin guardar nada (se puede analizar el
+    mismo archivo todas las veces que haga falta). También dice qué se cargaría en el banco de horas y si ese
+    día ya se había cargado, para preguntar "¿Desea cargar al banco de horas?"."""
+    contenido, datos = await _leer_excel_fichadas(archivo)
+    filas, finales, resumen, sin_control = _procesar_fichadas(db, datos)
+    ultima = ultimo_dia_cargado(db)
+    banco = sumar_deudas_al_banco(db, datos, archivo.filename, actual, simular=True, ultima=ultima)
+    historial = guardar_historial(db, datos, finales, contenido, archivo.filename, actual, ultima, simular=True)
     return {
         "archivo": archivo.filename, "hoja": datos["hoja"], "desde": datos["desde"], "hasta": datos["hasta"],
         "filas": filas, "avisos": datos["avisos"], "sin_control": sin_control,
-        "banco": banco, "historial": historial,
+        "banco": banco, "historial": historial, "carga": _estado_carga(db, datos, ultima),
         "resumen": [{"codigo": k, "nombre": n, "cantidad": resumen.get(k, 0)} for k, n in excel_fichadas.NOMBRES_ALERTA.items()],
     }
+
+
+@router.post("/fichadas/cargar")
+async def cargar_fichadas_al_banco(request: Request, archivo: UploadFile = File(...),
+                                   db: Session = Depends(get_db), actual=Depends(_fichadas)):
+    """Carga el Excel de asistencia al banco de horas y al historial (después de que el usuario lo confirma).
+    No pisa nada: si el día ya se cargó, se rechaza; los días anteriores al último cargado no se cargan."""
+    contenido, datos = await _leer_excel_fichadas(archivo)
+    _, finales, _, _ = _procesar_fichadas(db, datos)
+    ultima = ultimo_dia_cargado(db)
+    estado = _estado_carga(db, datos, ultima)
+    if estado["todo_cargado"]:
+        raise HTTPException(status_code=409, detail="Ese día ya se cargó al banco de horas: " + "; ".join(estado["detalle"])
+                            + ". No se volvió a cargar, para no pisar los datos.")
+    if estado["solo_consulta"]:
+        raise HTTPException(status_code=409, detail=f"La fecha es anterior al último día cargado en el banco de horas "
+                                                    f"({_fecha_corta(ultima)}): solo se puede consultar.")
+    banco = sumar_deudas_al_banco(db, datos, archivo.filename, actual, simular=False, ultima=ultima)
+    historial = guardar_historial(db, datos, finales, contenido, archivo.filename, actual, ultima)
+    rango = _fecha_corta(datos["desde"]) + ("" if datos["desde"] == datos["hasta"] else f" al {_fecha_corta(datos['hasta'])}")
+    _auditar(db, actual, request, f"Carga de fichadas del {rango} al banco de horas ({archivo.filename}): "
+                                  f"{banco['sumados']} deudas, {banco['compensados']} compensaciones, "
+                                  f"{historial['guardadas']} fichadas guardadas en el historial")
+    return {"banco": banco, "historial": historial}
 
 
 @router.post("/fichadas/importar")
@@ -1119,7 +1169,7 @@ def ultimo_dia_cargado(db: Session) -> Optional[date]:
 
 
 def guardar_historial(db: Session, datos: dict, finales: dict, contenido: bytes, archivo_nombre: Optional[str],
-                      actual: dict, ultima: Optional[date]) -> dict:
+                      actual: dict, ultima: Optional[date], simular: bool = False) -> dict:
     """Guarda en el historial las fichadas de cada persona y día la PRIMERA vez que se carga ese día.
     Los días anteriores al último ya cargado no se guardan (solo consulta), igual que en el banco.
     finales: {(cuil, fecha): alertas ya filtradas (sin control, etc.)}."""
@@ -1128,8 +1178,8 @@ def guardar_historial(db: Session, datos: dict, finales: dict, contenido: bytes,
     nuevas = [f for f in datos["filas"]
               if not (ultima and f["fecha"] < ultima)
               and (excel_home_office.solo_digitos(f["cuil"]), f["fecha"]) not in existentes]
-    if not nuevas:
-        return {"guardadas": 0, "ya_guardadas": len(datos["filas"]) - len(nuevas)}
+    if not nuevas or simular:
+        return {"guardadas": len(nuevas), "ya_guardadas": len(datos["filas"]) - len(nuevas)}
     huella = hashlib.sha256(contenido).hexdigest()
     arch = db.query(FichadaArchivo).filter(FichadaArchivo.hash_sha256 == huella).first()
     if arch is None:

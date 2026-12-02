@@ -120,6 +120,52 @@ function fiListadoAlertas(filas) {
         : `<tr><td colspan="3" class="fi-aviso">No hay alertas para mostrar con estos filtros.</td></tr>`;
 }
 
+// Después de analizar: "¿Desea cargar al banco de horas?" (o por qué no se puede)
+function fiPreguntaCarga(r) {
+    const c = r.carga || {};
+    const b = r.banco || {};
+    const rango = fiFecha(r.desde) + (r.desde === r.hasta ? "" : " al " + fiFecha(r.hasta));
+    if (c.todo_cargado) {
+        return `<div id="fi-pregunta" class="fi-aviso-banco"><b>Este día ya se cargó al banco de horas:</b> ${escapeHTML(c.detalle.join("; "))}.
+            No se vuelve a cargar, para no pisar los datos. Podés seguir consultándolo.</div>`;
+    }
+    if (c.solo_consulta) {
+        return `<div id="fi-pregunta" class="fi-aviso-banco"><b>Solo consulta.</b> La fecha es anterior al último día cargado en el banco
+            de horas (${fiFecha(c.ultima_fecha_banco)}), así que no se puede cargar.</div>`;
+    }
+    const partes = [];
+    if (b.sumados) partes.push(`se suman ${b.sumados} deuda(s) (${escapeHTML(b.total)})`);
+    if (b.compensados) partes.push(`${b.compensados} compensan deuda con horas de más (${escapeHTML(b.total_compensado)})`);
+    const extra = c.ya_cargadas && c.ya_cargadas.length
+        ? `<br><span class="fi-sub">Ya cargados antes (no se tocan): ${escapeHTML(c.detalle.join("; "))}.</span>` : "";
+    return `<div id="fi-pregunta" class="fi-pregunta">
+        <b>¿Desea cargar al banco de horas las fichadas del ${rango}?</b><br>
+        ${partes.length ? `En el banco ${partes.join(" y ")}.` : "No hay deudas ni compensaciones para el banco."}
+        Se guardan ${r.historial ? r.historial.guardadas : 0} fichada(s) en el Historial. Cada día se carga una sola vez.${extra}
+        <div class="fi-botones">
+            <button type="button" id="fi-cargar-si" class="fi-btn">Sí, cargar al banco de horas</button>
+            <button type="button" id="fi-cargar-no">No, solo consultar</button>
+        </div></div>`;
+}
+
+async function fiCargarAlBanco(boton) {
+    boton.disabled = true;
+    try {
+        const datos = new FormData();
+        datos.append("archivo", FI.archivo);
+        const res = await fetch("/api/rrhh/fichadas/cargar", { method: "POST", headers: fiHeaders(), body: datos });
+        if (!res.ok) throw new Error(await fiError(res, "No se pudo cargar al banco de horas."));
+        const r = await res.json();
+        document.getElementById("fi-pregunta").innerHTML = `<b>Cargado.</b> Banco de horas: ${r.banco.sumados} deuda(s) sumada(s)` +
+            `${r.banco.compensados ? `, ${r.banco.compensados} compensada(s)` : ""}. Historial: ${r.historial.guardadas} fichada(s) guardada(s).`;
+        fiToast("Cargado al banco de horas.");
+        if (typeof bhCargar === "function") bhCargar();
+    } catch (e) {
+        boton.disabled = false;
+        fiToast(e.message, true);
+    }
+}
+
 // Solo consulta: el servidor lee el Excel y devuelve las alertas, sin guardar nada
 async function fiAnalizar(archivo) {
     if (!archivo) return;
@@ -135,36 +181,23 @@ async function fiAnalizar(archivo) {
         if (!res.ok) throw new Error(await fiError(res, "No se pudo analizar el archivo."));
         FI.analisis = await res.json();
         FI.alerta = null;
-        // Lo que deben ya se sumó al banco de horas en el servidor: refrescamos la lista
-        if (typeof bhCargar === "function") bhCargar();
+        FI.archivo = archivo;
         const sinUsuario = FI.analisis.filas.filter(f => !f.en_sistema);
         const avisos = FI.analisis.avisos;
-        const bb = FI.analisis.banco || {};
-        const avisoBanco = bb.filas_anteriores
-            ? `<div class="fi-aviso-banco"><b>${bb.solo_consulta ? "Solo consulta." : "Atención."}</b>
-                 Fecha anterior a la última cargada en el banco de horas (${fiFecha(bb.ultima_fecha_banco)}):
-                 ${bb.solo_consulta ? "este Excel no modificó el banco." : `${bb.filas_anteriores} fila(s) de días anteriores no se sumaron al banco.`}
-                 El análisis y las alertas se muestran igual.</div>`
-            : "";
-        if (sinUsuario.length || avisos.length || avisoBanco) {
-            caja.innerHTML = avisoBanco +
-                (sinUsuario.length ? `<details><summary>${sinUsuario.length} persona(s) que no están como usuarios del sistema</summary><ul>${sinUsuario.map(f => `<li>${escapeHTML(f.nombre)} (${escapeHTML(f.cuil)})</li>`).join("")}</ul></details>` : "") +
-                (avisos.length ? `<details><summary>Avisos (${avisos.length})</summary><ul>${avisos.map(x => `<li>${escapeHTML(x)}</li>`).join("")}</ul></details>` : "");
-            caja.style.display = "block";
-        } else {
-            caja.style.display = "none";
-        }
+        caja.innerHTML = fiPreguntaCarga(FI.analisis) +
+            (sinUsuario.length ? `<details><summary>${sinUsuario.length} persona(s) que no están como usuarios del sistema</summary><ul>${sinUsuario.map(f => `<li>${escapeHTML(f.nombre)} (${escapeHTML(f.cuil)})</li>`).join("")}</ul></details>` : "") +
+            (avisos.length ? `<details><summary>Avisos (${avisos.length})</summary><ul>${avisos.map(x => `<li>${escapeHTML(x)}</li>`).join("")}</ul></details>` : "");
+        caja.style.display = "block";
+        const si = document.getElementById("fi-cargar-si");
+        if (si) si.onclick = () => fiCargarAlBanco(si);
+        const no = document.getElementById("fi-cargar-no");
+        if (no) no.onclick = () => {
+            document.getElementById("fi-pregunta").innerHTML = `<span class="fi-sub">Solo consulta: no se cargó nada al banco de horas.</span>`;
+        };
         fiPintar();
         const total = FI.analisis.resumen.reduce((n, r) => n + r.cantidad, 0);
         const sinControl = FI.analisis.sin_control ? `, ${FI.analisis.sin_control} sin control por Cód Reg` : "";
-        const b = FI.analisis.banco || { sumados: 0, ya_sumados: 0 };
-        const partes = [];
-        if (b.sumados) partes.push(`se sumaron ${b.sumados} deuda(s) (${b.total})`);
-        if (b.compensados) partes.push(`${b.compensados} compensaron deuda con horas de más (${b.total_compensado})`);
-        const banco = b.solo_consulta ? " Solo consulta: no se modificó el banco de horas."
-            : partes.length ? ` Banco de horas: ${partes.join(" y ")}.`
-            : b.ya_sumados ? " Banco de horas: ese día ya estaba sumado." : "";
-        fiToast(`Analizado: ${FI.analisis.filas.length} personas, ${total} alertas${sinControl}.${banco}`);
+        fiToast(`Analizado: ${FI.analisis.filas.length} personas, ${total} alertas${sinControl}. No se guardó nada.`);
     } catch (e) {
         fiToast(e.message || "No se pudo conectar con el servidor.", true);
     }
