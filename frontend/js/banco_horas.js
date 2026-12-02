@@ -209,7 +209,7 @@ async function bhExportar(boton) {
     boton.disabled = false;
 }
 
-// ---- Limpiar registros (solo Administrador): borra el banco para volver a cargarlo desde cero ----
+// ---- Limpiar registros (quien tenga acceso a Control de Fichadas): borra el banco para volver a cargarlo desde cero ----
 function bhLimpiar() {
     const caja = bhCaja(`<b class="fi-error">Limpiar registros del control de fichadas</b><br>
         Esto <b>no se puede deshacer</b>. Antes conviene apretar <b>Exportar banco de horas</b> para guardar una copia.

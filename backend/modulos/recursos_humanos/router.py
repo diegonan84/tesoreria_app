@@ -1289,9 +1289,7 @@ class LimpiarBancoIn(schemas.BaseModel):
 def limpiar_banco_horas(datos: LimpiarBancoIn, request: Request, db: Session = Depends(get_db), actual=Depends(_fichadas)):
     """Borra los registros del control de fichadas para volver a cargar todo como la primera vez:
     el banco de horas (todo, o solo lo sumado desde los Excel de fichadas) y las fichadas guardadas.
-    Solo Administrador, y hay que escribir BORRAR. No se puede deshacer (conviene exportar antes)."""
-    if "Administrador" not in (actual.get("roles") or []):
-        raise HTTPException(status_code=403, detail="Solo un Administrador puede limpiar los registros de fichadas.")
+    Lo puede usar quien tenga acceso a Control de Fichadas; hay que escribir BORRAR. No se puede deshacer (conviene exportar antes)."""
     if (datos.confirmacion or "").strip().upper() != "BORRAR":
         raise HTTPException(status_code=400, detail="Para confirmar hay que escribir BORRAR.")
     banco = db.query(BancoHorasMovimiento)
