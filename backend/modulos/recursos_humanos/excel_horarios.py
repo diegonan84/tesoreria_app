@@ -9,15 +9,20 @@ Una hoja por área. En cada hoja:
 Celdas de día: la franja horaria en texto ("9:00 a 16:00", "8 A 15", "DGAI 9 A 16"...).
 El día Home/remoto va pintado de amarillo y/o con una "R" en el texto.
 Columnas G en adelante: observaciones libres.
+
+También lee el formato nuevo que genera `exportar` (fila 3 con ENTRADA | SALIDA debajo de cada día,
+horas en celdas separadas y el día Home marcado solo en amarillo).
 El color de la celda del nombre se guarda tal cual (se usa para el Cód Reg).
 """
 import colorsys
 import io
 import re
+from datetime import datetime, time
 from typing import List, Optional
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 
 from .excel_home_office import _color_relleno, _colores_tema, _normalizar
 from .franjas import leer_franja
@@ -47,15 +52,47 @@ def _color_significativo(celda, tema) -> Optional[str]:
 
 
 def _buscar_encabezado(ws):
-    """Fila y columnas de 'APELLIDO Y NOMBRES' y de cada día (en las primeras 10 filas)."""
+    """Fila y columnas de 'APELLIDO Y NOMBRES' y de cada día (en las primeras 10 filas).
+
+    Formato viejo: una columna por día con la franja en texto ("8 a 15 - R").
+    Formato nuevo: debajo de cada día, dos columnas ENTRADA | SALIDA; ahí cada día es (entrada, salida)."""
     for fila in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 10)):
         nombres = {_normalizar(c.value): c.column for c in fila if c.value is not None}
         if all(d in nombres for d in DIAS):
+            nro = fila[0].row
             col_nombre = next((col for k, col in nombres.items() if "APELLIDO" in k or "NOMBRE" in k), 1)
             # La columna "CÓD REG" que agrega nuestra exportación no es observación
             ignorar = {col for k, col in nombres.items() if k.replace(" ", "").replace(".", "") == "CODREG"}
-            return fila[0].row, col_nombre, [nombres[d] for d in DIAS], ignorar
+            cols = [nombres[d] for d in DIAS]
+            if (_normalizar(ws.cell(row=nro + 1, column=cols[0]).value) == "ENTRADA"
+                    and _normalizar(ws.cell(row=nro + 1, column=cols[0] + 1).value) == "SALIDA"):
+                cols = [(c, c + 1) for c in cols]
+            return nro, col_nombre, cols, ignorar
     return None, None, None, set()
+
+
+def _hora_texto(valor) -> Optional[str]:
+    """Hora de una celda ENTRADA/SALIDA (time, datetime, fracción de día o texto) como 'HH:MM'."""
+    if valor is None or (isinstance(valor, str) and not valor.strip()):
+        return None
+    if isinstance(valor, (time, datetime)):
+        return f"{valor.hour:02d}:{valor.minute:02d}"
+    if isinstance(valor, (int, float)) and 0 <= valor < 1:
+        minutos = round(valor * 24 * 60)
+        return f"{minutos // 60:02d}:{minutos % 60:02d}"
+    return str(valor).strip()
+
+
+def _valor_dia(ws, nro, col):
+    """Texto de la franja de un día: en el formato nuevo arma 'HH:MM a HH:MM' con ENTRADA y SALIDA
+    (si la celda está combinada o solo tiene texto en ENTRADA, ese texto tal cual)."""
+    if not isinstance(col, tuple):
+        return ws.cell(row=nro, column=col).value
+    entrada = _hora_texto(ws.cell(row=nro, column=col[0]).value)
+    salida = _hora_texto(ws.cell(row=nro, column=col[1]).value)
+    if entrada and salida:
+        return f"{entrada} a {salida}"
+    return entrada or salida
 
 
 def leer(contenido: bytes) -> dict:
@@ -76,12 +113,13 @@ def leer(contenido: bytes) -> dict:
             avisos.append(f"Hoja \"{ws.title}\": no tiene los encabezados LUNES a VIERNES, se saltea.")
             continue
         hojas.append(ws.title)
-        ultima_col = max(cols_dias)
+        doble = isinstance(cols_dias[0], tuple)  # formato ENTRADA | SALIDA
+        ultima_col = cols_dias[-1][1] if doble else max(cols_dias)
         subsector = None
         for nro in range(fila_enc + 1, ws.max_row + 1):
             nombre = ws.cell(row=nro, column=col_nombre).value
             nombre = re.sub(r"\s+", " ", str(nombre)).strip() if nombre is not None else ""
-            valores = [ws.cell(row=nro, column=c).value for c in cols_dias]
+            valores = [_valor_dia(ws, nro, c) for c in cols_dias]
             hay_dias = any(v is not None and str(v).strip() for v in valores)
 
             if not nombre:
@@ -92,14 +130,15 @@ def leer(contenido: bytes) -> dict:
 
             dias, remotos = [], 0
             for i, col in enumerate(cols_dias):
-                celda = ws.cell(row=nro, column=col)
-                franja = leer_franja(celda.value)
+                celda = ws.cell(row=nro, column=col[0] if doble else col)
+                franja = leer_franja(valores[i])
                 amarillo = es_amarillo(_color_relleno(celda, tema))
                 if franja is None:
                     dias.append({"tipo": "SIN_HORARIO", "texto": None, "desde": None, "hasta": None, "lugar": None})
                     continue
                 remoto = franja.remoto or amarillo
-                if franja.remoto != amarillo:
+                # En el formato ENTRADA | SALIDA el Home se marca solo con el amarillo (sin "R")
+                if franja.remoto != amarillo and not doble:
                     avisos.append(f"{ws.title}, fila {nro} ({nombre}), {DIAS[i].capitalize()}: "
                                   + ("tiene R pero no está pintado de amarillo" if franja.remoto
                                      else "está en amarillo pero no tiene R") + "; se toma como Home.")
@@ -130,10 +169,28 @@ def leer(contenido: bytes) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Exportar con el mismo formato
+# Exportar (formato ENTRADA | SALIDA)
 # ---------------------------------------------------------------------------
+#   A: APELLIDO Y NOMBRES | B..K: LUNES..VIERNES, cada uno ENTRADA y SALIDA | L: OBSERVACIONES | M: CÓD REG
+OSCURO = "1A3644"
+COL_OBS = 2 + 2 * len(DIAS)          # L
+COL_COD = COL_OBS + 1                # M
+
+
 def _relleno(hex_rgb: str) -> PatternFill:
     return PatternFill("solid", start_color=hex_rgb, end_color=hex_rgb)
+
+
+def _celdas_dia(d: dict):
+    """(entrada, salida, texto_combinado) para un día. Si la franja se entiende y no trae lugar
+    ("ENTE HU 6 a 12"), van las horas en ENTRADA y SALIDA; si no, el texto en las dos celdas combinadas."""
+    texto = (d.get("texto") or "").strip()
+    if not texto:
+        return None, None, ("R" if d["tipo"] == "HOME" else None)
+    f = leer_franja(texto)
+    if f and f.entendida and not f.lugar:
+        return f.desde, f.hasta, None
+    return None, None, (f.limpio or f.texto) if f else texto
 
 
 def exportar(personas: List[dict]) -> bytes:
@@ -141,8 +198,15 @@ def exportar(personas: List[dict]) -> bytes:
                    dias: [{tipo, texto}] * 5}] ya ordenadas."""
     wb = Workbook()
     wb.remove(wb.active)
-    borde = Border(*(Side(style="thin", color="BFBFBF"),) * 4)
+    fino = Side(style="thin", color="BFBFBF")
+    separador = Side(style="medium", color="595959")   # entre días y bloques
     negrita = Font(bold=True)
+    encabezado = Font(bold=True, color="FFFFFF")
+    centro = Alignment(horizontal="center", vertical="center")
+
+    def borde(col: int) -> Border:
+        izq = separador if col in (2, COL_OBS, COL_COD) or (col >= 2 and col < COL_OBS and col % 2 == 0) else fino
+        return Border(left=izq, right=fino, top=fino, bottom=fino)
 
     areas = []
     for p in personas:
@@ -151,17 +215,30 @@ def exportar(personas: List[dict]) -> bytes:
 
     for area in areas:
         ws = wb.create_sheet(re.sub(r"[\\/*?:\[\]]", " ", area)[:31])
-        ws.append(["PERSONAL", "FRANJA HORARIA"])
-        ws.merge_cells(start_row=1, start_column=2, end_row=1, end_column=6)
-        ws.append(["APELLIDO Y NOMBRES", *DIAS, "OBSERVACIONES", "CÓD REG"])
-        for fila in (1, 2):
-            for celda in ws[fila]:
-                celda.font = Font(bold=True, color="FFFFFF")
-                celda.fill = _relleno("1A3644")
-                celda.alignment = Alignment(horizontal="center")
-                celda.border = borde
 
-        presentes = [0] * 5
+        # --- Encabezado (3 filas, fondo oscuro) ---
+        ws.cell(row=1, column=1, value="PERSONAL")
+        ws.cell(row=1, column=2, value="FRANJA HORARIA")
+        ws.merge_cells(start_row=1, start_column=2, end_row=1, end_column=COL_OBS - 1)
+        ws.cell(row=2, column=1, value="APELLIDO Y NOMBRES")
+        for i, dia in enumerate(DIAS):
+            col = 2 + 2 * i
+            ws.cell(row=2, column=col, value=dia)
+            ws.merge_cells(start_row=2, start_column=col, end_row=2, end_column=col + 1)
+            ws.cell(row=3, column=col, value="ENTRADA")
+            ws.cell(row=3, column=col + 1, value="SALIDA")
+        ws.cell(row=2, column=COL_OBS, value="OBSERVACIONES")
+        ws.cell(row=2, column=COL_COD, value="CÓD REG")
+        for fila in (1, 2, 3):
+            for col in range(1, COL_COD + 1):
+                celda = ws.cell(row=fila, column=col)
+                celda.font = encabezado
+                celda.fill = _relleno(OSCURO)
+                celda.alignment = centro
+                celda.border = borde(col)
+
+        # --- Personas ---
+        presentes = [0] * len(DIAS)
         subsector = object()
         for p in (x for x in personas if (x.get("area") or "SIN ÁREA") == area):
             if p.get("subsector") != subsector:
@@ -170,35 +247,49 @@ def exportar(personas: List[dict]) -> bytes:
                     ws.append([subsector])
                     ws.cell(row=ws.max_row, column=1).font = negrita
                     ws.cell(row=ws.max_row, column=1).fill = _relleno("B4C6E7")
-            nombre = f"{p['apellido']},{p['nombre']}".upper()
-            textos = []
-            for d in p["dias"]:
-                texto = d.get("texto") or ""
-                if d["tipo"] == "HOME" and not re.search(r"(^|[\s\-:])R(\s|$|:)", texto, re.I):
-                    texto = f"{texto} - R".strip(" -") if texto else "R"
-                textos.append(texto)
-            ws.append([nombre, *textos, p.get("observacion") or "", p.get("cod_reg") or ""])
-            fila = ws.max_row
+            fila = ws.max_row + 1
+            ws.cell(row=fila, column=1, value=f"{p['apellido']},{p['nombre']}".upper())
             if p.get("color"):
                 ws.cell(row=fila, column=1).fill = _relleno(p["color"])
-            for i, d in enumerate(p["dias"]):
-                celda = ws.cell(row=fila, column=2 + i)
-                celda.alignment = Alignment(horizontal="center")
-                if d["tipo"] == "HOME":
-                    celda.fill = _relleno(AMARILLO)
-                elif d["tipo"] == "CONVOCADO":
-                    presentes[i] += 1
-            for celda in ws[fila][:8]:
-                celda.border = borde
+            ws.cell(row=fila, column=COL_OBS, value=p.get("observacion") or None)
+            ws.cell(row=fila, column=COL_COD, value=p.get("cod_reg") or None)
 
-        # Igual que la planilla original: totales sin nombre (así no se confunde con una persona al reimportar)
-        ws.append([None, *presentes, "← presenciales por día"])
-        for celda in ws[ws.max_row][:6]:
+            for i, d in enumerate(p["dias"]):
+                col = 2 + 2 * i
+                entrada, salida, texto = _celdas_dia(d)
+                if texto is not None:
+                    ws.cell(row=fila, column=col, value=texto)
+                    ws.merge_cells(start_row=fila, start_column=col, end_row=fila, end_column=col + 1)
+                else:
+                    ws.cell(row=fila, column=col, value=entrada)
+                    ws.cell(row=fila, column=col + 1, value=salida)
+                for c in (col, col + 1):
+                    celda = ws.cell(row=fila, column=c)
+                    celda.number_format = "hh:mm"
+                    celda.alignment = Alignment(horizontal="center" if texto is not None else "right")
+                    if d["tipo"] == "HOME":
+                        celda.fill = _relleno(AMARILLO)
+                if d["tipo"] == "CONVOCADO":
+                    presentes[i] += 1
+            for col in range(1, COL_COD + 1):
+                ws.cell(row=fila, column=col).border = borde(col)
+
+        # Totales sin nombre (así no se confunde con una persona al reimportar), debajo de cada SALIDA
+        fila = ws.max_row + 1
+        for i, n in enumerate(presentes):
+            celda = ws.cell(row=fila, column=3 + 2 * i, value=n)
             celda.font = negrita
-            celda.alignment = Alignment(horizontal="center")
-        for letra, ancho in zip("ABCDEFGH", (42, 18, 18, 18, 18, 18, 50, 10)):
-            ws.column_dimensions[letra].width = ancho
-        ws.freeze_panes = "B3"
+            celda.alignment = Alignment(horizontal="right")
+        ws.cell(row=fila, column=COL_OBS, value="← presenciales por día")
+        for col in range(1, COL_COD + 1):
+            ws.cell(row=fila, column=col).border = borde(col)
+
+        ws.column_dimensions["A"].width = 34
+        for col in range(2, COL_OBS):
+            ws.column_dimensions[get_column_letter(col)].width = 10.5
+        ws.column_dimensions[get_column_letter(COL_OBS)].width = 40
+        ws.column_dimensions[get_column_letter(COL_COD)].width = 32
+        ws.freeze_panes = "B4"
 
     if not wb.worksheets:
         wb.create_sheet("Horarios").append(["Sin datos"])
