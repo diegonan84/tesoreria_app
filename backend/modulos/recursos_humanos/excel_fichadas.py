@@ -148,8 +148,23 @@ def _se_quedo_de_mas(d_in: Optional[int], d_out: Optional[int]) -> bool:
     return (d_in is None or d_in <= TOLERANCIA_PUNTUAL_MIN) and (d_out is None or d_out >= -TOLERANCIA_PUNTUAL_MIN)
 
 
+# Incidencia "Entrada demorada / Salida anticipada - Razones personales": si igual hizo más de 7 h y
+# entró después de las 08:00, el excedente compensa lo que deba en el banco (pedido de RRHH, 02/12/2026).
+INCIDENCIA_ED_SA_RP = "ED_SA_RP"
+ENTRADA_LIMITE_ED_SA_RP = time(8, 0)
+
+
+def es_ed_sa_rp_que_compensa(fila: dict) -> bool:
+    return (_norm(fila.get("incidencia")).startswith(INCIDENCIA_ED_SA_RP)
+            and (fila.get("cant_horas_min") or 0) > JORNADA_MIN
+            and fila.get("r_ingreso") is not None and fila["r_ingreso"] > ENTRADA_LIMITE_ED_SA_RP)
+
+
 def minutos_de_mas(fila: dict) -> int:
-    """Minutos trabajados por encima de las 7 h (convocado, sin incidencia); sirven para compensar deuda."""
+    """Minutos trabajados por encima de las 7 h; sirven para compensar deuda (nunca dejan saldo a favor).
+    Cuentan los de un convocado sin incidencia, y los de quien tiene incidencia ED_SA_RP si entró después de las 08:00."""
+    if es_ed_sa_rp_que_compensa(fila):
+        return (fila.get("cant_horas_min") or 0) - JORNADA_MIN
     if fila.get("incidencia") or not fila.get("convocado"):
         return 0
     return max(0, (fila.get("cant_horas_min") or 0) - JORNADA_MIN)
